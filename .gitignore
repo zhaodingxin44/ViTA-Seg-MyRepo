@@ -105,3 +105,4 @@ extract_cocoa_indices.py
 
 # Config with absolute paths (use relative path configs instead)
 config_local.yaml
+checkpoint

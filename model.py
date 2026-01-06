@@ -216,7 +216,12 @@ class ViTEncoder(nn.Module):
         
     def _load_pretrained_encoder(self, model_name: str):
         """Carica encoder pre-addestrato da varie fonti"""
+        import os
         print(f"🔄 Loading pretrained ViT: {model_name}")
+        if model_name.endswith('.pth') or os.path.exists(model_name):
+            print(f"✅ Preparing local architecture for checkpoint loading...")
+            self._init_from_scratch(num_layers=12, num_heads=12, mlp_ratio=4, dropout=0.1)
+            return
         
         if model_name.startswith('timm:') and TIMM_AVAILABLE:
             self._load_from_timm(model_name.replace('timm:', ''))

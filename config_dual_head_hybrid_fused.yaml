@@ -1,5 +1,5 @@
 # Configuration for Hybrid+Fused Dual-Head ViTA-Seg Model
-# Shared early decoder + task-specific late decoder + fusion architecture
+# Optimized for SCI Tier 1 Paper Submission: Full Multi-task Learning
 
 model:
   img_size: 224
@@ -12,43 +12,40 @@ model:
   dropout: 0.1
   shared_channels: [512, 256]  # Early shared layers: 768→512→256
   task_specific_channels: [128, 64]  # Late task-specific layers: 256→128→64
-  pretrained_model: "vit_base_patch16_224.mae"  # Use MAE pretrained ViT
+  pretrained_model: "/root/ViTA-Seg/best-models-dual-head-hybrid-fused/hybridfused_occ_0.25-lr_5e-06-bs_16-1231_1816/best_model_epoch_28.pth"
   freeze_backbone: False
   freeze_pretrained: False
 
 data:
-  datasets: "kins"  # Options: 'vitasim', 'cocoa', 'kins', 'both', 'all'
+  # 必须是字符串 "all"，原代码通过此关键字级联加载 KINS, ViTASim, COCOA
+  datasets: "cocoa"
   target_size: [224, 224]
   
   vitasim:
-    root_dir: "C:/Users/Proprietario/Desktop/Donato/python_project/c2f-seg/data/ViTASimDataArol"
-    train_annotations: "C:/Users/Proprietario/Desktop/Donato/python_project/c2f-seg/data/ViTASimDataArol/ViTASim_amodal_train2014_with_classes.json"
-    val_annotations: "C:/Users/Proprietario/Desktop/Donato/python_project/c2f-seg/data/ViTASimDataArol/ViTASim_amodal_val2014_with_classes.json"
-    train_fusion: "C:/Users/Proprietario/Desktop/Donato/python_project/c2f-seg/data/ViTASimDataArol/fusion_train.pkl"
-    val_fusion: "C:/Users/Proprietario/Desktop/Donato/python_project/c2f-seg/data/ViTASimDataArol/fusion_test.pkl"
+    root_dir: "/root/ViTA-Seg/data/ViTA-SimData"
+    train_annotations: "/root/ViTA-Seg/data/ViTA-SimData/ViTASim_amodal_train2014_with_classes.json"
+    val_annotations: "/root/ViTA-Seg/data/ViTA-SimData/ViTASim_amodal_val2014_with_classes.json"
+    train_fusion: null
+    val_fusion: null
   
   cocoa:
-    root_dir: "C:/Users/Proprietario/Desktop/Donato/python_project/c2f-seg/data/COCOA"
-    train_annotations: "C:/Users/Proprietario/Desktop/Donato/python_project/c2f-seg/data/COCOA/COCO_amodal_train2014_with_classes.json"
-    val_annotations: "C:/Users/Proprietario/Desktop/Donato/python_project/c2f-seg/data/COCOA/COCO_amodal_val2014_with_classes.json"
+    root_dir: "/root/ViTA-Seg/data/COCOA"
+    train_annotations: "/root/ViTA-Seg/data/COCOA/COCO_amodal_train2014_with_classes.json"
+    val_annotations: "/root/ViTA-Seg/data/COCOA/COCO_amodal_val2014.json"
   
   kins:
-    root_dir: "C:/Users/Proprietario/Desktop/Donato/python_project/c2f-seg/data/KINS"
+    root_dir: "/root/ViTA-Seg/data/KINS"
+    # 原代码会自动拼接 root_dir，此处仅保留文件名以防路径重复报错
     train_annotations: "update_train_2020.json"
     val_annotations: "update_test_2020.json"
-    train_fusion: "fusion_train_kins.pkl"
-    val_fusion: "fusion_test_kins.pkl"
+    train_fusion: null
+    val_fusion: null
     enlarge_coef: 2.0
-  
-  d2sa:
-    root_dir: "C:/Users/Proprietario/Desktop/Donato/python_project/c2f-seg/data/D2SA"
-    train_annotations: "C:/Users/Proprietario/Desktop/Donato/python_project/c2f-seg/data/D2SA/D2S_amodal_augmented.json"
-    val_annotations: "C:/Users/Proprietario/Desktop/Donato/python_project/c2f-seg/data/D2SA/D2S_amodal_validation.json"
 
 training:
   epochs: 100
-  batch_size: 8
-  num_workers: 0
+  batch_size: 16 # 根据你的 RTX 5880 (49G) 显存优化，对齐复现建议
+  num_workers: 0 # Linux 环境下建议开启多进程加载
   learning_rate: 5.0e-6
   min_lr: 1.0e-8
   weight_decay: 0.01
@@ -56,7 +53,6 @@ training:
   gradient_accumulation_steps: 2
   seed: 42
   
-  # Loss weights for hybrid+fused dual-head model
   loss_weights:
     amodal: 1.0
     occluded: 0.25
@@ -73,10 +69,8 @@ training:
     type: "warmup_linear"
     warmup_iters: 1000
   
-  mixed_precision: false
+  mixed_precision: true # 你的显卡支持 FP16 混合精度训练，建议开启
 
-# WandB configuration
 wandb:
-  project: "vita-seg-dual-head-hybrid-fused"
+  project: "vita-seg-full-reproduction"
   entity: null
-  notes: "Hybrid+Fused decoder: shared early (768→512→256) + task-specific late (256→128→64) + fusion"

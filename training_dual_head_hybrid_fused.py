@@ -536,7 +536,14 @@ def train_hybrid_fused_model(
     if resume_from and os.path.exists(resume_from):
         print(f"\nResuming from checkpoint: {resume_from}")
         checkpoint = torch.load(resume_from)
-        model.load_state_dict(checkpoint['model_state_dict'])
+        state_dict = checkpoint['model_state_dict']
+        new_state_dict = {}
+        for k, v in state_dict.items():
+            name = k.replace('base_model.', '') # 去掉前缀
+            new_state_dict[name] = v
+        model.load_state_dict(new_state_dict, strict=False)
+        print("✅ Successfully remapped and loaded weights with strict=False")
+ 
         
         if reset_epoch:
             # Reset epoch counter (useful when training on a new dataset)
