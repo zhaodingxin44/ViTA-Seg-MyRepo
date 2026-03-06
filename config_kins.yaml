@@ -1,0 +1,62 @@
+# KINS Fine-tuning Configuration for Phase 2 (Sim2Real Adaptation)
+# 核心目标：激活 SGRF 模块的几何分支，消除红色斑块
+
+model:
+  img_size: 224
+  patch_size: 16
+  in_channels: 4        # 🔥 RGB(3) + Mask(1)
+  embed_dim: 768
+  depth: 12
+  num_heads: 12
+  mlp_ratio: 4
+  dropout: 0.1
+  shared_channels: [512, 256]
+  task_specific_channels: [128, 64]
+
+  pretrained_model: "/root/ViTA-Seg/checkpoint/mae_pretrain_vit_base.pth"
+  freeze_backbone: False
+  freeze_pretrained: False
+
+data:
+  datasets: "kins"      # 🔥 [关键] 必须是 "kins"，否则代码不读下面的配置
+  target_size: [224, 224]
+  
+  # KINS 路径配置 (已根据你的旧配置修正文件名)
+  kins:
+    root_dir: "/root/ViTA-Seg/data/KINS"
+    train_annotations: "update_train_2020.json"  # ✅ 修正
+    val_annotations: "update_test_2020.json"    # ✅ 修正
+    enlarge_coef: 2.0   # 扩大检测框，包含背景上下文
+
+training:
+  epochs: 50            # 微调跑50轮足够
+  batch_size: 64        # 你的48G显存足够大
+  num_workers: 8
+  learning_rate: 5.0e-5 # 微调低学习率
+  min_lr: 1.0e-7
+  weight_decay: 0.01
+  gradient_clip_norm: 0.1
+  gradient_accumulation_steps: 1
+  seed: 42              # ✅ 补回了种子
+  
+  loss_weights:
+    amodal: 1.0
+    occluded: 0.25
+    dice: 1.0 
+    bce: 1.0
+  
+  optimizer:
+    type: "adamw"
+    beta1: 0.9
+    beta2: 0.999
+    eps: 1.0e-8
+  
+  scheduler:
+    type: "warmup_linear"
+    warmup_iters: 500
+  
+  mixed_precision: true
+
+wandb:
+  project: "ViTA-Seg-Ablation-Studies"
+  entity: null

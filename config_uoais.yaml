@@ -1,0 +1,62 @@
+# Configuration for Hybrid+Fused Dual-Head ViTA-Seg Model on UOAIS-Sim
+# Optimized based on SCI Tier 1 Paper Submission settings
+
+model:
+  img_size: 224
+  patch_size: 16
+  in_channels: 4        # 🔥 [关键修改] 必须是4！因为我们在代码里做了 RGB(3) + VisibleMask(1) 的拼接
+  embed_dim: 768
+  depth: 12
+  num_heads: 12
+  mlp_ratio: 4
+  dropout: 0.1
+  shared_channels: [512, 256]        # Early shared layers
+  task_specific_channels: [128, 64]  # Late task-specific layers
+  # 这里建议指向你打算 Resume 的那个 best_model，保持一致性（虽然会被 --resume 覆盖）
+  pretrained_model: "/root/ViTA-Seg/checkpoint/mae_pretrain_vit_base.pth"
+  freeze_backbone: False
+  freeze_pretrained: False
+
+data:
+  datasets: "uoais"
+  target_size: [224, 224]
+  
+  # UOAIS-Sim 配置
+  uoais:
+    root_dir: "/root/ViTA-Seg/data/UOAIS-Sim"
+    train_annotations: "/root/ViTA-Seg/data/UOAIS-Sim/annotations/coco_anns_uoais_sim_train.json"
+    val_annotations: "/root/ViTA-Seg/data/UOAIS-Sim/annotations/coco_anns_uoais_sim_val.json"
+
+training:
+  epochs: 100
+  batch_size: 64
+  num_workers: 8       # 避免多进程报错
+  learning_rate: 2.0e-5 # 🔥 [优化] 稍微调大一点点，帮助新加入的 SGRF 模块快速冷启动
+  min_lr: 1.0e-7
+  weight_decay: 0.01
+  gradient_clip_norm: 0.1
+  gradient_accumulation_steps: 1 # 🔥 [修正] 你的显卡很强(48GB)，设为1跑得最快；如果有显存压力再改回2
+  seed: 42
+  
+  loss_weights:
+    amodal: 1.0
+    occluded: 0.25
+    dice: 1.0 
+    bce: 1.0
+  
+  optimizer:
+    type: "adamw"
+    beta1: 0.9
+    beta2: 0.999
+    eps: 1.0e-8
+  
+  scheduler:
+    type: "warmup_linear"
+    warmup_iters: 1000
+  
+  mixed_precision: true
+
+wandb:
+  project: "VidTA-Seg-UOAIS-Finetune"
+  name: "sg_inet_uoais_scratch_mae"
+  entity: null

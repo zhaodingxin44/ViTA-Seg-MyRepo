@@ -7,875 +7,443 @@ import os
 import json
 import numpy as np
 import pickle
-from typing import Dict, List, Union
-from typing import Dict
+from typing import Dict, List
+import glob # 记得在文件头部导入这个
 
 try:
     from pycocotools import mask as coco_mask
     PYCOCOTOOLS_AVAILABLE = True
 except ImportError:
     PYCOCOTOOLS_AVAILABLE = False
-    print("Warning: pycocotools not available. Install with: pip install pycocotools")
+    print("Warning: pycocotools not available.")
 
-class ViTASimDataset(Dataset):
-    def __init__(self, root_dir: str, annotation_file: str, split: str = 'train', 
-                 fusion_file: str = None, target_size=(224, 224)):
-        """
-        Dataset for ViTASim amodal segmentation data
-        
-        Args:
-            root_dir: Root directory containing the ViTASimData folder
-            annotation_file: Path to the JSON annotation file (COCO format)
-            split: 'train' or 'val'
-            fusion_file: Path to the fusion pickle file (optional, for additional data)
-            target_size: Target size for images (H, W)
-        """
-        self.root_dir = root_dir
-        self.split = split
-        self.target_size = target_size
-        
-        # Load COCO-format annotations
-        with open(annotation_file, 'r') as f:
-            coco_data = json.load(f)
-        
-        # Create image id to filename mapping
-        self.images = {img['id']: img for img in coco_data['images']}
-        
-        # Filter annotations by split if needed
-        self.annotations = coco_data['annotations']
-        
-        # Load fusion data if provided
-        self.fusion_data = None
-        if fusion_file and os.path.exists(fusion_file):
-            with open(fusion_file, 'rb') as f:
-                self.fusion_data = pickle.load(f)
-        
-        print(f"Loaded {len(self.annotations)} annotations for {split} split")
-        if self.fusion_data:
-            print(f"Loaded fusion data with {len(self.fusion_data)} entries")
-    
-    def decode_rle_mask(self, rle_data: Dict) -> np.ndarray:
-        """
-        Decode RLE mask to binary numpy array
-        
-        Args:
-            rle_data: Dictionary with 'size' and 'counts' keys
-            
-        Returns:
-            Binary mask as numpy array
-        """
-        if PYCOCOTOOLS_AVAILABLE:
-            return coco_mask.decode(rle_data)
-        else:
-            # Fallback implementation for RLE decoding
-            return self._decode_rle_fallback(rle_data)
-    
-    def _decode_rle_fallback(self, rle_data: Dict) -> np.ndarray:
-        """
-        Fallback RLE decoder when pycocotools is not available
-        """
-        h, w = rle_data['size']
-        counts = rle_data['counts']
-        
-        if isinstance(counts, str):
-            # Compressed RLE string - simplified decoding
-            mask = np.zeros(h * w, dtype=np.uint8)
-            return mask.reshape(h, w)
-        else:
-            # Uncompressed RLE
-            mask = np.zeros(h * w, dtype=np.uint8)
-            idx = 0
-            flag = 0
-            for count in counts:
-                mask[idx:idx+count] = flag
-                idx += count
-                flag = 1 - flag
-            return mask.reshape(h, w)
-
-    def crop_and_resize(self, image: Image.Image, visible_mask: np.ndarray, 
-                       amodal_mask: np.ndarray, bbox: List[float]) -> tuple:
-        """
-        Crop image and masks according to bbox and resize to target size
-        
-        Args:
-            image: PIL Image
-            visible_mask: Numpy array for visible mask
-            amodal_mask: Numpy array for amodal mask
-            bbox: [x, y, width, height] in COCO format
-            
-        Returns:
-            Tuple of (cropped_image, cropped_visible_mask, cropped_amodal_mask)
-        """
-        # Convert COCO bbox format [x, y, w, h] to [x1, y1, x2, y2]
-        x, y, w, h = bbox
-        x1, y1, x2, y2 = int(x), int(y), int(x + w), int(y + h)
-        
-        # Add padding for context (20% of bbox size)
-        pad_factor = 0.2
-        pad_w = int(w * pad_factor)
-        pad_h = int(h * pad_factor)
-        
-        x1 = max(0, x1 - pad_w)
-        y1 = max(0, y1 - pad_h)
-        x2 = min(image.size[0], x2 + pad_w)
-        y2 = min(image.size[1], y2 + pad_h)
-        
-        # Crop image
-        image_crop = image.crop((x1, y1, x2, y2))
-        
-        # Crop masks
-        visible_mask_crop = visible_mask[y1:y2, x1:x2]
-        amodal_mask_crop = amodal_mask[y1:y2, x1:x2]
-        
-        # Convert masks to PIL for resizing
-        visible_mask_pil = Image.fromarray(visible_mask_crop.astype(np.uint8))
-        amodal_mask_pil = Image.fromarray(amodal_mask_crop.astype(np.uint8))
-        
-        # Resize to target size
-        image_resized = image_crop.resize(self.target_size, Image.BILINEAR)
-        visible_mask_resized = visible_mask_pil.resize(self.target_size, Image.NEAREST)
-        amodal_mask_resized = amodal_mask_pil.resize(self.target_size, Image.NEAREST)
-        
-        return image_resized, np.array(visible_mask_resized), np.array(amodal_mask_resized)
-    
-    def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
-        annotation = self.annotations[idx]
-        
-        # Get image info
-        image_id = annotation['image_id']
-        image_info = self.images[image_id]
-        
-        # Load image - try multiple path structures
-        # First try: root_dir/ViTASimData/split2014/filename (old structure)
-        img_path = os.path.join(self.root_dir, 'ViTASimData', f"{self.split}2014", image_info['file_name'])
-        if not os.path.exists(img_path):
-            # Second try: root_dir/split2014/filename (direct structure, for ViTASimDataArol)
-            img_path = os.path.join(self.root_dir, f"{self.split}2014", image_info['file_name'])
-        if not os.path.exists(img_path):
-            # Third try: root_dir/train2014 or val2014 based on filename prefix
-            # This handles COCOA-style structure where both train and val are in same folder
-            filename_split = 'train' if 'train' in image_info['file_name'].lower() else 'val'
-            img_path = os.path.join(self.root_dir, f"{filename_split}2014", image_info['file_name'])
-        
-        if not os.path.exists(img_path):
-            raise FileNotFoundError(f"Image not found: {img_path}")
-        
-        image = Image.open(img_path).convert('RGB')
-        
-        # Decode masks from RLE format
-        amodal_mask = self.decode_rle_mask(annotation['segmentation'])
-        visible_mask = self.decode_rle_mask(annotation['visible_mask'])
-        
-        # Get bbox and crop/resize
-        bbox = annotation['bbox']
-        image_crop, visible_mask_crop, amodal_mask_crop = self.crop_and_resize(
-            image, visible_mask, amodal_mask, bbox
-        )
-        
-        # Convert to tensors
-        # Image: normalize to [0, 1] and apply ImageNet normalization
-        image_tensor = transforms.ToTensor()(image_crop)
-        # Apply ImageNet normalization
-        normalize = transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
-        image_tensor = normalize(image_tensor)
-        
-        # Masks: convert to float tensors - ALREADY in [0, 1] from decode_rle_mask
-        # DO NOT divide by 255 since decode returns binary {0, 1} values
-        visible_mask_tensor = torch.from_numpy(visible_mask_crop).float().unsqueeze(0)
-        amodal_mask_tensor = torch.from_numpy(amodal_mask_crop).float().unsqueeze(0)
-        
-        return {
-            'image': image_tensor,
-            'visible_mask': visible_mask_tensor,
-            'amodal_mask': amodal_mask_tensor,
-            'bbox': torch.tensor(bbox, dtype=torch.float32),
-            'category_id': annotation['category_id'],
-            'image_id': image_id,
-            'annotation_id': annotation['id'],
-            'area': annotation['area'],
-            'iscrowd': annotation.get('iscrowd', 0),
-            'occlude_rate': annotation.get('occlude_rate', 0.0),
-            'filename': image_info['file_name'],
-            'dataset': 'vitasim'  # Add dataset identifier for consistency
-        }
-
-    def __len__(self) -> int:
-        return len(self.annotations)
-
-
-class COCOADataset(Dataset):
-    def __init__(self, root_dir: str, annotation_file: str, split: str = 'train', target_size=(224, 224)):
-        self.root_dir = root_dir
-        self.split = split
-        self.target_size = target_size
-        
-        with open(annotation_file, 'r') as f:
-            coco_data = json.load(f)
-        
-        self.images = {img['id']: img for img in coco_data['images']}
-        self.annotations = coco_data['annotations']
-        
-        self.transform = transforms.Compose([
-            transforms.ToTensor(),
-            transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
-        ])
-        
-        print(f"✅ COCOA Dataset Loaded: {len(self.annotations)} samples (Flat-List Fix Applied).")
-
-    def __len__(self) -> int:
-        return len(self.annotations)
-
-    def decode_segmentation(self, seg, h, w, debug=False):
+class BaseDataset(Dataset):
+    """Base class for all amodal datasets to handle common logic"""
+    def decode_any_mask(self, seg_data, h, w):
+        """Robust decoding for RLE, Polygon, or mixed formats"""
         mask = np.zeros((h, w), dtype=np.uint8)
+        if not seg_data: return mask
+        
         try:
-            if isinstance(seg, list):
-                # -----------------------------------------------------------
-                # 🔥 核心修复：检测是否为扁平列表 [x1, y1, x2, y2...]
-                if len(seg) > 0 and isinstance(seg[0], (int, float)):
-                    seg = [seg] # 包装成 [[x1, y1, ...]]
-                # -----------------------------------------------------------
-
-                for poly in seg:
-                    if isinstance(poly, (list, np.ndarray)) and len(poly) >= 4:
-                        p = np.array(poly).reshape((-1, 2))
-                        # 检查归一化坐标
-                        if p.max() <= 1.5: 
-                            p[:, 0] *= w
-                            p[:, 1] *= h
-                        p = p.astype(np.int32)
-                        cv2.fillPoly(mask, [p], 1)
-            elif isinstance(seg, dict) and 'counts' in seg:
-                from pycocotools import mask as coco_mask
-                m = coco_mask.decode(seg)
-                if m.shape != (h, w): m = cv2.resize(m, (w, h), interpolation=cv2.INTER_NEAREST)
-                mask = np.maximum(mask, m)
+            # 1. RLE Format (dict)
+            if isinstance(seg_data, dict) and 'counts' in seg_data:
+                if PYCOCOTOOLS_AVAILABLE:
+                    m = coco_mask.decode(seg_data)
+                    if m.shape != (h, w): m = cv2.resize(m, (w, h), interpolation=cv2.INTER_NEAREST)
+                    return m
+            
+            # 2. Polygon Format (list)
+            elif isinstance(seg_data, list):
+                # 扁平列表 [x1, y1, ...] 转为 [[x1, y1, ...]]
+                if len(seg_data) > 0 and isinstance(seg_data[0], (int, float)):
+                    seg_data = [seg_data]
+                
+                if PYCOCOTOOLS_AVAILABLE:
+                    rles = coco_mask.frPyObjects(seg_data, h, w)
+                    rle = coco_mask.merge(rles)
+                    return coco_mask.decode(rle)
+                else:
+                    # Fallback cv2
+                    for poly in seg_data:
+                        pts = np.array(poly).reshape((-1, 2)).astype(np.int32)
+                        cv2.fillPoly(mask, [pts], 1)
+                    return mask
         except Exception as e:
-            if debug: print(f"❌ Decode Error: {e}")
+            # print(f"Warning: Mask decode failed: {e}")
+            pass
         return mask
 
-    def safe_crop_resize(self, img_pil, visible_mask, amodal_mask, bbox):
-        x, y, w, h = bbox
-        x1, y1, x2, y2 = int(x), int(y), int(x + w), int(y + h)
-        
-        pad = 10 
-        img_w, img_h = img_pil.size
-        x1, y1 = max(0, x1 - pad), max(0, y1 - pad)
-        x2, y2 = min(img_w, x2 + pad), min(img_h, y2 + pad)
-        
-        if x2 <= x1 or y2 <= y1: x1, y1, x2, y2 = 0, 0, img_w, img_h
-
-        img_crop = img_pil.crop((x1, y1, x2, y2)).resize(self.target_size, Image.BILINEAR)
-        vis_crop = visible_mask[y1:y2, x1:x2]
-        amo_crop = amodal_mask[y1:y2, x1:x2]
-        
-        vis_res = cv2.resize(vis_crop, self.target_size, interpolation=cv2.INTER_NEAREST)
-        amo_res = cv2.resize(amo_crop, self.target_size, interpolation=cv2.INTER_NEAREST)
-        
-        return img_crop, vis_res, amo_res
-
-    def __getitem__(self, idx: int):
-        # 重试机制 (Retry Mechanism)
-        for i in range(50):
-            current_idx = (idx + i) % len(self.annotations)
-            ann = self.annotations[current_idx]
-            img_info = self.images.get(ann['image_id'])
-            
-            # --- Debug 控制: 只在第1个Epoch的前几个样本打印 ---
-            debug = (i == 0) or (i % 10 == 0)
-
-            if not img_info: continue
-            fname = img_info['file_name']
-
-            # --- 1. 动态路径匹配 (保持不变) ---
-            path_try_1 = os.path.join(self.root_dir, f"{self.split}2014", fname)
-            path_try_2 = os.path.join(self.root_dir, "train2014", fname)
-            path_try_3 = os.path.join(self.root_dir, "val2014", fname)
-            path_try_4 = os.path.join(self.root_dir, fname)
-
-            if os.path.exists(path_try_1): img_path = path_try_1
-            elif os.path.exists(path_try_2): img_path = path_try_2
-            elif os.path.exists(path_try_3): img_path = path_try_3
-            elif os.path.exists(path_try_4): img_path = path_try_4
-            else:
-                if debug: print(f"❌ File Not Found: {fname}")
-                continue
-
-            h, w = img_info['height'], img_info['width']
-            amodal_mask = np.zeros((h, w), dtype=np.uint8)
-            visible_mask = np.zeros((h, w), dtype=np.uint8)
-            
-            try:
-                # =======================================================
-                # 🔥 核心修复逻辑
-                # =======================================================
-                
-                # 1. 解析 Amodal Mask (全貌)
-                # 优先检查顶层 segmentation
-                if 'segmentation' in ann:
-                    amodal_mask = self.decode_segmentation(ann['segmentation'], h, w, debug=debug)
-                # 都没有则尝试从 regions 合并
-                elif 'regions' in ann:
-                    for r in ann['regions']:
-                        if 'segmentation' in r:
-                            m = self.decode_segmentation(r['segmentation'], h, w, debug=False)
-                            amodal_mask = np.maximum(amodal_mask, m)
-
-                # 2. 解析 Visible Mask (可见部分)
-                has_visible_data = False
-
-                # 策略 A: 检查顶层字段 (Standard COCOA / KINS / D2SA)
-                if 'visible_mask' in ann:
-                    visible_mask = self.decode_segmentation(ann['visible_mask'], h, w, debug=debug)
-                    has_visible_data = True
-                elif 'i_segm' in ann: # KINS
-                    visible_mask = self.decode_segmentation(ann['i_segm'], h, w, debug=debug)
-                    has_visible_data = True
-                elif 'inmodal_seg' in ann: # D2SA
-                    visible_mask = self.decode_segmentation(ann['inmodal_seg'], h, w, debug=debug)
-                    has_visible_data = True
-
-                # 策略 B: 如果顶层没有，利用 regions
-                if not has_visible_data and 'regions' in ann:
-                    # 注意：你的数据里 regions 没有 is_occluded 字段
-                    # 所以这里我们只能把所有 regions 当作可见，除非有特殊标记
-                    for r in ann['regions']:
-                        seg = r.get('segmentation')
-                        if seg:
-                            m = self.decode_segmentation(seg, h, w, debug=False)
-                            # 如果有 explicit visible mask
-                            if 'visible_mask' in r:
-                                m_vis = self.decode_segmentation(r['visible_mask'], h, w, debug=False)
-                                visible_mask = np.maximum(visible_mask, m_vis)
-                                has_visible_data = True
-                            # 如果有 is_occluded 字段 (你的数据没有，但为了兼容性保留)
-                            elif 'is_occluded' in r:
-                                occ = r.get('is_occluded')
-                                if str(occ).lower() in ['0', 'false', 'none']:
-                                    visible_mask = np.maximum(visible_mask, m)
-                                    has_visible_data = True
-                            # 🔥 策略 C: 利用 occlude_rate 字段
-                            elif 'occlude_rate' in r:
-                                rate = r['occlude_rate']
-                                # 如果遮挡率为 0，说明完全可见
-                                if rate == 0:
-                                    visible_mask = np.maximum(visible_mask, m)
-                                    has_visible_data = True
-                
-                # 策略 D: 顶层兜底 (应对 ID 1, 2 这种 occlude_rate=0 的情况)
-                if not has_visible_data:
-                    # 如果顶层标记显示 occlude_rate 为 0，直接让 visible = amodal
-                    if ann.get('occlude_rate', 1) == 0:
-                         visible_mask = amodal_mask.copy()
-                         has_visible_data = True
-
-                # =======================================================
-
-                if amodal_mask.sum() == 0: continue
-                
-                # 最后的兜底：如果还是没找到 visible，为了防止报错，设为 amodal
-                if visible_mask.sum() == 0: 
-                    visible_mask = amodal_mask.copy()
-
-                pos = np.where(amodal_mask > 0)
-                if len(pos[0]) == 0: continue
-                
-                ymin, xmin, ymax, xmax = np.min(pos[0]), np.min(pos[1]), np.max(pos[0]), np.max(pos[1])
-                bbox = [float(xmin), float(ymin), float(xmax - xmin), float(ymax - ymin)]
-
-                # --- Debug 打印 (只在第1个epoch的前几个样本打印) ---
-                if debug and idx < 3 and i == 0:
-                    occ_area = np.sum((amodal_mask > 0) & (visible_mask == 0))
-                    print(f"[DEBUG Final] ID: {ann['image_id']} | Occ Pixels: {occ_area}")
-                    if occ_area > 0: print("   ✅ Good! Occlusion found.")
-                    elif ann.get('occlude_rate') == 0: print("   ℹ️ Normal: Object is fully visible (Rate=0).")
-                    else: print("   ⚠️ Warning: Rate>0 but no occlusion pixels found (Check annotations).")
-
-                image = Image.open(img_path).convert('RGB')
-                img_c, vis_c, amo_c = self.safe_crop_resize(image, visible_mask, amodal_mask, bbox)
-
-                return {
-                    'image': self.transform(img_c),
-                    'visible_mask': torch.from_numpy(vis_c).float().unsqueeze(0),
-                    'amodal_mask': torch.from_numpy(amo_c).float().unsqueeze(0),
-                    'bbox': torch.tensor(bbox, dtype=torch.float32),
-                    'category_id': 1,
-                    'dataset': 'cocoa',
-                    'image_id': img_info['id']
-                }
-            except Exception as e:
-                if debug: 
-                    print(f"⚠️ Load Error: {e}")
-                continue
-        
-        raise RuntimeError(f"🔥 FATAL: Failed 50 attempts starting at {idx}.")
-
-
-class KINSDataset(Dataset):
-    """
-    Dataset for KINS (KITTI INStance) amodal segmentation data
-    
-    KINS uses the same COCO annotation format but with different structure.
-    Follows the same preprocessing as C2F-Seg for fair comparison.
-    """
-    def __init__(self, root_dir: str, annotation_file: str, split: str = 'train',
-                 fusion_file: str = None, target_size=(224, 224), enlarge_coef=2.0):
-        """
-        Args:
-            root_dir: Root directory containing KINS dataset
-            annotation_file: Path to the JSON annotation file (e.g., update_train_2020.json)
-            split: 'train' or 'test'
-            fusion_file: Optional fusion pickle file for C2F-Seg predictions
-            target_size: Target size for images (H, W)
-            enlarge_coef: Bbox enlargement coefficient for cropping (default: 2.0)
-        """
-        self.root_dir = root_dir
-        self.split = split
-        self.target_size = target_size
-        self.enlarge_coef = enlarge_coef
-        
-        # Load annotations
-        with open(annotation_file, 'r') as f:
-            kins_data = json.load(f)
-        
-        # Create image dictionaries
-        self.images = {img['id']: img for img in kins_data['images']}
-        
-        # Filter out invalid annotations (bbox with width or height <= 0)
-        valid_annotations = []
-        invalid_count = 0
-        for ann in kins_data['annotations']:
-            bbox = ann.get('i_bbox', [0, 0, 0, 0])
-            # Check if bbox is valid (width and height > 0)
-            if bbox[2] > 0 and bbox[3] > 0:
-                valid_annotations.append(ann)
-            else:
-                invalid_count += 1
-        
-        self.annotations = valid_annotations
-        
-        if invalid_count > 0:
-            print(f"  ⚠️  Filtered out {invalid_count} annotations with invalid bboxes")
-        
-        # Create annotation lookup by image_id for efficiency
-        self.anns_by_image = {}
-        for ann in self.annotations:
-            img_id = ann['image_id']
-            if img_id not in self.anns_by_image:
-                self.anns_by_image[img_id] = []
-            self.anns_by_image[img_id].append(ann)
-        
-        # Image directory
-        self.img_dir = os.path.join(root_dir, f"{split}ing", "image_2")
-        
-        # Load fusion data if provided
-        self.fusion_data = None
-        if fusion_file and os.path.exists(fusion_file):
-            with open(fusion_file, 'rb') as f:
-                self.fusion_data = pickle.load(f)
-        
-        print(f"Loaded {len(self.annotations)} KINS annotations for {split} split")
-        print(f"  Images directory: {self.img_dir}")
-    
-    def decode_segmentation(self, segmentation, height, width):
-        """
-        Decode polygon or RLE segmentation to binary mask
-        
-        Args:
-            segmentation: List of polygons or RLE dict
-            height: Image height
-            width: Image width
-            
-        Returns:
-            Binary mask as numpy array (H, W) with values in {0, 1}
-        """
-        if not PYCOCOTOOLS_AVAILABLE:
-            raise ImportError("pycocotools is required for KINS dataset. Install with: pip install pycocotools")
-        
-        if isinstance(segmentation, list):
-            # Polygon format
-            rles = coco_mask.frPyObjects(segmentation, height, width)
-            rle = coco_mask.merge(rles)
-        elif isinstance(segmentation, dict):
-            # RLE format
-            if isinstance(segmentation['counts'], list):
-                rle = coco_mask.frPyObjects(segmentation, height, width)
-            else:
-                rle = segmentation
-        else:
-            raise ValueError(f"Unknown segmentation format: {type(segmentation)}")
-        
-        return coco_mask.decode(rle).astype(np.float32)
-    
-    def crop_and_resize(self, image: Image.Image, visible_mask: np.ndarray,
-                       amodal_mask: np.ndarray, bbox: List[float]) -> tuple:
-        """
-        Crop image and masks according to bbox with padding and resize to target size
-        Similar to C2F-Seg preprocessing
-        
-        Args:
-            image: PIL Image
-            visible_mask: Visible mask (inmodal) as numpy array
-            amodal_mask: Amodal mask as numpy array
-            bbox: Bounding box [x, y, width, height] in COCO format
-            
-        Returns:
-            Tuple of (image_crop, visible_crop, amodal_crop)
-        """
-        W, H = image.size
+    def process_data(self, image, amodal, visible, bbox, target_size=(224, 224)):
+        # BBox format fix: [x,y,w,h] -> [x1,y1,x2,y2]
         x, y, w, h = bbox
         
-        # Handle invalid bboxes (width or height <= 0)
-        if w <= 0 or h <= 0:
-            # Return default crops of minimum size
-            x1, y1, x2, y2 = 0, 0, min(10, W), min(10, H)
-            image_crop = image.crop((x1, y1, x2, y2))
-            visible_crop = visible_mask[y1:y2, x1:x2]
-            amodal_crop = amodal_mask[y1:y2, x1:x2]
-        else:
-            # Calculate padded bbox using enlarge_coef
-            pad_w = int(w * (self.enlarge_coef - 1) / 2)
-            pad_h = int(h * (self.enlarge_coef - 1) / 2)
-            
-            x1 = max(0, int(x) - pad_w)
-            y1 = max(0, int(y) - pad_h)
-            x2 = min(W, int(x + w) + pad_w)
-            y2 = min(H, int(y + h) + pad_h)
-            
-            # Ensure valid crop coordinates
-            x1 = min(x1, W - 1)
-            y1 = min(y1, H - 1)
-            x2 = max(x1 + 1, min(x2, W))  # Ensure x2 > x1
-            y2 = max(y1 + 1, min(y2, H))  # Ensure y2 > y1
-            
-            # Crop image and masks
-            image_crop = image.crop((x1, y1, x2, y2))
-            visible_crop = visible_mask[y1:y2, x1:x2]
-            amodal_crop = amodal_mask[y1:y2, x1:x2]
+        # Padding
+        pad = max(w, h) * 0.2
+        img_w, img_h = image.size
+        x1 = max(0, int(x - pad))
+        y1 = max(0, int(y - pad))
+        x2 = min(img_w, int(x + w + pad))
+        y2 = min(img_h, int(y + h + pad))
         
-        # Resize to target size
-        image_crop = image_crop.resize(self.target_size, Image.BILINEAR)
-        visible_crop = cv2.resize(visible_crop, self.target_size, interpolation=cv2.INTER_LINEAR)
-        amodal_crop = cv2.resize(amodal_crop, self.target_size, interpolation=cv2.INTER_LINEAR)
+        # Crop
+        img_crop = image.crop((x1, y1, x2, y2)).resize(target_size, Image.BILINEAR)
         
-        return image_crop, visible_crop, amodal_crop
-    
-    def __getitem__(self, idx: int) -> Dict:
-        """
-        Get a sample from the dataset
+        # Mask Crop & Resize
+        vis_crop = visible[y1:y2, x1:x2]
+        amo_crop = amodal[y1:y2, x1:x2]
         
-        Returns:
-            Dictionary with keys: image, visible_mask, amodal_mask, bbox, etc.
-        """
-        annotation = self.annotations[idx]
-        image_id = annotation['image_id']
-        image_info = self.images[image_id]
+        vis_res = cv2.resize(vis_crop, target_size, interpolation=cv2.INTER_NEAREST)
+        amo_res = cv2.resize(amo_crop, target_size, interpolation=cv2.INTER_NEAREST)
         
-        # Load image
-        img_path = os.path.join(self.img_dir, image_info['file_name'])
-        image = Image.open(img_path).convert('RGB')
-        H, W = image_info['height'], image_info['width']
+        # To Tensor
+        img_tensor = transforms.ToTensor()(img_crop)
+        norm = transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
+        img_tensor = norm(img_tensor)
         
-        # Decode masks
-        amodal_mask = self.decode_segmentation(annotation['a_segm'], H, W)
-        visible_mask = self.decode_segmentation(annotation['i_segm'], H, W)
-        
-        # Get bbox (inmodal bbox) - already validated during init
-        bbox = annotation['i_bbox']  # [x, y, width, height]
-        
-        # Crop and resize
-        image_crop, visible_crop, amodal_crop = self.crop_and_resize(
-            image, visible_mask, amodal_mask, bbox
+        return (
+            img_tensor,
+            torch.from_numpy(vis_res).float().unsqueeze(0),
+            torch.from_numpy(amo_res).float().unsqueeze(0)
         )
+
+# =========================================================================
+# ✅ 修复版 KINS Dataset (支持 inmodal_seg)
+# =========================================================================
+class KINSDataset(BaseDataset):
+    def __init__(self, root_dir, annotation_file, split='train', fusion_file=None, target_size=(224, 224), enlarge_coef=None):
+        self.root_dir = root_dir
+        self.img_dir = os.path.join(root_dir, "testing/image_2" if split != 'train' else "training/image_2")
+        self.split = split
+        with open(annotation_file, 'r') as f: self.coco = json.load(f)
+        self.images = {i['id']: i for i in self.coco['images']}
+        self.anns = [a for a in self.coco['annotations'] if not a.get('iscrowd', 0)]
+        print(f"✅ KINS ({split}): Loaded {len(self.anns)} anns. (Fixed Key Logic)")
+
+    def __len__(self): return len(self.anns)
+    
+    def __getitem__(self, idx):
+        ann = self.anns[idx]
+        img_info = self.images[ann['image_id']]
+        h, w = img_info['height'], img_info['width']
         
-        # Convert to tensors
-        image_tensor = transforms.ToTensor()(image_crop)
-        # Apply ImageNet normalization
-        normalize = transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
-        image_tensor = normalize(image_tensor)
+        # 1. Amodal Mask
+        amodal = self.decode_any_mask(ann.get('segmentation'), h, w)
         
-        # Masks: convert to float tensors
-        visible_mask_tensor = torch.from_numpy(visible_crop).float().unsqueeze(0)
-        amodal_mask_tensor = torch.from_numpy(amodal_crop).float().unsqueeze(0)
+        # 2. Visible Mask (关键修复点)
+        # 优先找 'inmodal_seg' (这是 check_keys.py 确认的 KINS 真实 key)
+        # 其次找 'i_segm', 最后找 'visible_mask'
+        vis_data = ann.get('inmodal_seg', ann.get('i_segm', ann.get('visible_mask')))
+        
+        if vis_data:
+            visible = self.decode_any_mask(vis_data, h, w)
+        else:
+            # 只有在真找不到时才 Fallback，并尽量不要这么做
+            visible = amodal.copy() 
+
+        # 3. Load Image
+        path = os.path.join(self.img_dir, img_info['file_name'])
+        image = Image.open(path).convert('RGB')
+        
+        # 4. Process
+        bbox = ann.get('i_bbox', ann.get('bbox', [0,0,100,100]))
+        img_t, vis_t, amo_t = self.process_data(image, amodal, visible, bbox)
         
         return {
-            'image': image_tensor,
-            'visible_mask': visible_mask_tensor,
-            'amodal_mask': amodal_mask_tensor,
-            'bbox': torch.tensor(bbox, dtype=torch.float32),
-            'category_id': annotation['category_id'],
-            'image_id': image_id,
-            'annotation_id': annotation['id'],
-            'area': annotation.get('area', 0.0),
-            'iscrowd': annotation.get('iscrowd', 0),
-            'occlude_rate': annotation.get('occlude_rate', 0.0),
-            'filename': image_info['file_name'],
-            'dataset': 'kins'
+            'image': img_t, 'visible_mask': vis_t, 'amodal_mask': amo_t,
+            'dataset': 'kins', 'occlude_rate': ann.get('occlude_rate', 0.0)
         }
-    
-    def __len__(self) -> int:
-        return len(self.annotations)
 
-
-class D2SADataset(Dataset):
-    def __init__(self, root_dir: str, annotation_file: str, split: str = 'train', 
-                 target_size=(224, 224)):
-        """
-        Dataset for D2SA (D2S Amodal) amodal segmentation data
-        
-        D2SA is in COCO format with amodal annotations.
-        
-        Args:
-            root_dir: Root directory containing the D2SA dataset
-            annotation_file: Path to the JSON annotation file (COCO format with amodal annotations)
-            split: 'train' or 'val'
-            target_size: Target size for images (H, W)
-        """
+# =========================================================================
+# ✅ 修复版 COCOA Dataset (支持 Regions)
+# =========================================================================
+# =========================================================================
+# ✅ 终极修复版 COCOA Dataset (Instance Split + Painter's Algo)
+# =========================================================================
+class COCOADataset(BaseDataset):
+    def __init__(self, root_dir, annotation_file, split='train', target_size=(224, 224)):
         self.root_dir = root_dir
         self.split = split
         self.target_size = target_size
         
-        # Load COCO-format annotations
-        with open(annotation_file, 'r') as f:
-            coco_data = json.load(f)
-        
-        # Create image id to filename mapping
-        self.images = {img['id']: img for img in coco_data['images']}
-        
-        # Filter annotations by split if needed
-        self.annotations = coco_data['annotations']
-        
-        print(f"Loaded {len(self.annotations)} D2SA annotations for {split} split")
-    
-    def decode_segmentation(self, segmentation_data) -> np.ndarray:
-        """
-        Decode segmentation mask from various formats (RLE, polygon, etc.)
-        
-        Args:
-            segmentation_data: Segmentation data (can be RLE or polygon)
+        with open(annotation_file, 'r') as f: 
+            raw_data = json.load(f)
             
-        Returns:
-            Binary mask as numpy array
-        """
-        if isinstance(segmentation_data, dict):
-            # RLE format
-            if PYCOCOTOOLS_AVAILABLE:
-                return coco_mask.decode(segmentation_data)
-            else:
-                return self._decode_rle_fallback(segmentation_data)
-        elif isinstance(segmentation_data, list):
-            # Polygon format - need image size to convert
-            # For now, return empty mask - will be handled in __getitem__
-            return None
-        else:
-            # Unknown format
-            return np.zeros((self.target_size[0], self.target_size[1]), dtype=np.uint8)
-    
-    def _decode_rle_fallback(self, rle_data: Dict) -> np.ndarray:
-        """
-        Fallback RLE decoder when pycocotools is not available
-        """
-        h, w = rle_data['size']
-        counts = rle_data['counts']
+        self.images = {i['id']: i for i in raw_data['images']}
+        self.raw_anns = raw_data['annotations']
         
-        if isinstance(counts, str):
-            # Compressed RLE string - simplified decoding
-            mask = np.zeros(h * w, dtype=np.uint8)
-            return mask.reshape(h, w)
-        else:
-            # Uncompressed RLE
-            mask = np.zeros(h * w, dtype=np.uint8)
-            idx = 0
-            flag = 0
-            for count in counts:
-                mask[idx:idx+count] = flag
-                idx += count
-                flag = 1 - flag
-            return mask.reshape(h, w)
-    
-    def decode_polygon(self, segmentation, height, width):
-        """
-        Decode polygon segmentation to binary mask
+        # 🔥 核心改变 1: Flatten 操作
+        # 将 "每张图的标注" 拆解为 "每个物体的标注"
+        self.instance_list = []
         
-        Args:
-            segmentation: List of polygons
-            height: Image height
-            width: Image width
+        print(f"🔄 Flattening COCOA {split} dataset...")
+        for img_ann in self.raw_anns:
+            image_id = img_ann['image_id']
+            if 'regions' not in img_ann: continue
             
-        Returns:
-            Binary mask as numpy array (H, W)
-        """
-        if not PYCOCOTOOLS_AVAILABLE:
-            # Fallback: create mask from polygon using cv2
-            mask = np.zeros((height, width), dtype=np.uint8)
-            for poly in segmentation:
-                poly_points = np.array(poly).reshape((-1, 2)).astype(np.int32)
-                cv2.fillPoly(mask, [poly_points], 1)
-            return mask
-        else:
-            # Use pycocotools for accurate conversion
-            rles = coco_mask.frPyObjects(segmentation, height, width)
-            rle = coco_mask.merge(rles)
-            return coco_mask.decode(rle)
+            # 获取该图所有 regions 的 mask (为了计算遮挡)
+            # 假设 regions 列表顺序就是深度顺序 (index大 = 在前面/Foregound)
+            # 或者我们需要读取 'depth_constraint'，这里简化使用 list order
+            regions_data = []
+            img_h, img_w = self.images[image_id]['height'], self.images[image_id]['width']
+            
+            for idx, r in enumerate(img_ann['regions']):
+                if 'segmentation' not in r: continue
+                # 预先解码 mask，为了后续计算 IOA
+                # 注意：这会消耗内存，如果内存不够，可以在 getitem 里动态算
+                # 这里为了简单，存 meta 信息，getitem 里算
+                regions_data.append({
+                    'region_idx': idx,
+                    'meta': r,
+                    'image_id': image_id
+                })
+            
+            # 将每个 region 作为一个独立的训练样本
+            for r_item in regions_data:
+                # 只有当前 region 是由 valid polygon/rle 组成时才加入
+                self.instance_list.append({
+                    'target_region': r_item,
+                    'all_regions': regions_data # 存引用，用于动态计算遮挡
+                })
+                
+        print(f"✅ COCOA ({split}): Flattened {len(self.raw_anns)} images -> {len(self.instance_list)} instances.")
 
-    def crop_and_resize(self, image: Image.Image, visible_mask: np.ndarray, 
-                       amodal_mask: np.ndarray, bbox: List[float]) -> tuple:
-        """
-        Crop image and masks according to bbox and resize to target size
-        """
-        # Convert COCO bbox format [x, y, w, h] to [x1, y1, x2, y2]
-        x, y, w, h = bbox
-        x1, y1, x2, y2 = int(x), int(y), int(x + w), int(y + h)
-        
-        # Add padding for context (20% of bbox size)
-        pad_factor = 0.2
-        pad_w = int(w * pad_factor)
-        pad_h = int(h * pad_factor)
-        
-        x1 = max(0, x1 - pad_w)
-        y1 = max(0, y1 - pad_h)
-        x2 = min(image.size[0], x2 + pad_w)
-        y2 = min(image.size[1], y2 + pad_h)
-        
-        # Crop image
-        image_crop = image.crop((x1, y1, x2, y2))
-        
-        # Crop masks
-        visible_mask_crop = visible_mask[y1:y2, x1:x2]
-        amodal_mask_crop = amodal_mask[y1:y2, x1:x2]
-        
-        # Convert masks to PIL for resizing
-        visible_mask_pil = Image.fromarray(visible_mask_crop.astype(np.uint8))
-        amodal_mask_pil = Image.fromarray(amodal_mask_crop.astype(np.uint8))
-        
-        # Resize to target size
-        image_resized = image_crop.resize(self.target_size, Image.BILINEAR)
-        visible_mask_resized = visible_mask_pil.resize(self.target_size, Image.NEAREST)
-        amodal_mask_resized = amodal_mask_pil.resize(self.target_size, Image.NEAREST)
-        
-        return image_resized, np.array(visible_mask_resized), np.array(amodal_mask_resized)
+    def __len__(self): return len(self.instance_list)
     
-    def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
-        annotation = self.annotations[idx]
+    def __getitem__(self, idx):
+        item = self.instance_list[idx]
+        target = item['target_region']
+        all_regions_in_image = item['all_regions']
         
-        # Get image info
-        image_id = annotation['image_id']
-        image_info = self.images[image_id]
+        img_info = self.images[target['image_id']]
+        h, w = img_info['height'], img_info['width']
         
-        # Load image - D2SA should have images in root_dir/images/ or root_dir/<split>/
-        img_filename = image_info['file_name']
+        # 1. Decode Target Amodal Mask
+        amodal = self.decode_any_mask(target['meta']['segmentation'], h, w)
         
-        # Try multiple path structures
+        # 2. Compute Visible Mask (Painter's Algorithm)
+        # 逻辑：Visible = Amodal - Union(All Occluders)
+        # 假设：List 中 index 更大的 region 遮挡 index 更小的 region (Back-to-Front)
+        # 这在 COCOA 中通常成立 (layers)
+        
+        target_idx = target['region_idx']
+        occluder_mask = np.zeros((h, w), dtype=np.uint8)
+        
+        has_occluder = False
+        for other in all_regions_in_image:
+            # 只考虑 list 顺序在它后面的 (前景)
+            if other['region_idx'] > target_idx:
+                m = self.decode_any_mask(other['meta']['segmentation'], h, w)
+                occluder_mask = np.maximum(occluder_mask, m)
+                has_occluder = True
+        
+        if has_occluder:
+            # Visible = Amodal AND (NOT Occluder)
+            visible = cv2.bitwise_and(amodal, cv2.bitwise_not(occluder_mask))
+        else:
+            visible = amodal.copy()
+
+        # 兜底：如果算出来 visible 没了 (完全遮挡)，或者太小
+        if visible.sum() < 10: 
+            # 这种样本可能是异常的或者完全被挡住的，
+            # 训练时可以选择保留（作为负样本）或者强制 visible=amodal (如果数据只有单层)
+            # COCOA 通常不会完全遮挡，这里为了稳健：
+            if visible.sum() == 0: visible = amodal.copy() # Fallback
+
+        # 3. Load Image (Retry logic)
+        fname = img_info['file_name']
+        path = os.path.join(self.root_dir, f"{self.split}2014", fname)
+        if not os.path.exists(path): path = os.path.join(self.root_dir, "val2014", fname)
+        if not os.path.exists(path): path = os.path.join(self.root_dir, "train2014", fname)
+        
+        try:
+            image = Image.open(path).convert('RGB')
+        except:
+            # 创建黑图防止崩溃
+            image = Image.new('RGB', (w, h))
+
+        # 4. BBox
+        pos = np.where(amodal > 0)
+        if len(pos[0]) == 0: 
+            bbox = [0,0,10,10]
+        else:
+            y1, x1, y2, x2 = pos[0].min(), pos[1].min(), pos[0].max(), pos[1].max()
+            bbox = [x1, y1, x2-x1, y2-y1]
+        
+        img_t, vis_t, amo_t = self.process_data(image, amodal, visible, bbox)
+        
+        return {
+            'image': img_t, 
+            'visible_mask': vis_t, 
+            'amodal_mask': amo_t, 
+            'dataset': 'cocoa',
+            # 计算一下遮挡率用于 debug
+            'occlude_rate': 1.0 - (visible.sum() / (amodal.sum() + 1e-6))
+        }
+
+# =========================================================================
+# ✅ 修复版 UOAIS Dataset (支持 occluded_mask)
+# =========================================================================
+# 将这个类复制并替换 dataset.py 里原有的 UOAISSimDataset 类
+
+class UOAISSimDataset(BaseDataset):
+    def __init__(self, root_dir, annotation_file, split='train', target_size=(224, 224)):
+        self.root_dir = root_dir
+        self.split = split
+        with open(annotation_file, 'r') as f: self.coco = json.load(f)
+        self.images = {i['id']: i for i in self.coco['images']}
+        # Filter valid
+        self.anns = [a for a in self.coco['annotations'] if a.get('area', 0) > 0]
+        print(f"✅ UOAIS ({split}): Loaded {len(self.anns)} anns. (Robust Path)")
+
+    def __len__(self): return len(self.anns)
+    
+    def __getitem__(self, idx):
+        ann = self.anns[idx]
+        img_info = self.images[ann['image_id']]
+        h, w = img_info['height'], img_info['width']
+        
+        # 1. Amodal
+        amodal = self.decode_any_mask(ann.get('segmentation'), h, w)
+        
+        # 2. Visible
+        if 'visible_mask' in ann:
+            visible = self.decode_any_mask(ann['visible_mask'], h, w)
+        elif 'occluded_mask' in ann:
+            occluded = self.decode_any_mask(ann['occluded_mask'], h, w)
+            visible = cv2.bitwise_and(amodal, cv2.bitwise_not(occluded))
+        else:
+            visible = amodal.copy()
+
+        # 3. Robust Image Loading (🔥 修复核心)
+        fname = img_info['file_name']
+        
+        # 定义所有可能的路径组合
         possible_paths = [
-            os.path.join(self.root_dir, 'images', self.split, img_filename),
-            os.path.join(self.root_dir, 'images', img_filename),
-            os.path.join(self.root_dir, self.split, img_filename),
-            os.path.join(self.root_dir, img_filename),
+            os.path.join(self.root_dir, "images", fname),
+            os.path.join(self.root_dir, fname),
+            os.path.join(self.root_dir, self.split, fname), # 例如 root/train/fname
+            os.path.join(self.root_dir, "bin", "color", os.path.basename(fname)), # 针对 bin/color 结构
         ]
         
-        img_path = None
-        for path in possible_paths:
-            if os.path.exists(path):
-                img_path = path
+        image_path = None
+        for p in possible_paths:
+            if os.path.exists(p):
+                image_path = p
                 break
         
-        if img_path is None:
-            raise FileNotFoundError(f"Image not found. Tried paths: {possible_paths}")
-        
-        image = Image.open(img_path).convert('RGB')
-        H, W = image_info['height'], image_info['width']
-        
-        # Decode amodal mask
-        amodal_seg = annotation['segmentation']
-        if isinstance(amodal_seg, dict):
-            # RLE format
-            amodal_mask = self.decode_segmentation(amodal_seg)
+        # 如果还是找不到，打印错误并跳过（防止训练中断）
+        if image_path is None:
+            # print(f"⚠️ Image not found: {fname} (Tried: {possible_paths[0]}...)")
+            # 返回全黑图防止崩溃，或者你可以选择 raise Error
+            image = Image.new('RGB', (w, h))
         else:
-            # Polygon format
-            amodal_mask = self.decode_polygon(amodal_seg, H, W)
+            image = Image.open(image_path).convert('RGB')
         
-        # Decode visible mask
-        # D2SA should have visible_mask or inmodal_seg field
-        if 'visible_mask' in annotation:
-            visible_seg = annotation['visible_mask']
-            if isinstance(visible_seg, dict):
-                visible_mask = self.decode_segmentation(visible_seg)
-            else:
-                visible_mask = self.decode_polygon(visible_seg, H, W)
-        elif 'inmodal_seg' in annotation:
-            inmodal_seg = annotation['inmodal_seg']
-            if isinstance(inmodal_seg, dict):
-                visible_mask = self.decode_segmentation(inmodal_seg)
-            else:
-                visible_mask = self.decode_polygon(inmodal_seg, H, W)
+        img_t, vis_t, amo_t = self.process_data(image, amodal, visible, ann.get('bbox', [0,0,10,10]))
+        return {'image': img_t, 'visible_mask': vis_t, 'amodal_mask': amo_t, 'dataset': 'uoais'}
+
+# Backward compatibility
+class CombinedDataset(Dataset):
+    def __init__(self, datasets):
+        self.datasets = datasets
+        self.lengths = [len(d) for d in datasets]
+        self.offsets = np.cumsum([0] + self.lengths)
+    def __len__(self): return sum(self.lengths)
+    def __getitem__(self, idx):
+        ds_idx = np.searchsorted(self.offsets[1:], idx, side='right')
+        return self.datasets[ds_idx][idx - self.offsets[ds_idx]]
+# =========================================================================
+# ✅ 新增 OSD Dataset (Sim2Real 测试专用)
+# =========================================================================
+
+
+
+# =========================================================================
+# ✅ 最终版 OSD Dataset (支持 PNG 掩码格式)
+# =========================================================================
+class OSDDataset(BaseDataset):
+    def __init__(self, image_root, amodal_root, split='test', target_size=(224, 224)):
+        self.image_root = image_root
+        self.amodal_root = amodal_root
+        self.split = split
+        self.target_size = target_size
+        
+        # 1. 扫描所有的 Amodal PNG 掩码
+        # 假设 amodal_root 指向 .../amodal_annotation
+        if os.path.isdir(amodal_root):
+            self.mask_files = sorted(glob.glob(os.path.join(amodal_root, "*.png")))
         else:
-            # Fallback: use amodal mask as visible mask
+            self.mask_files = []
+            print(f"❌ Error: Amodal root is not a directory: {amodal_root}")
+
+        # 2. 自动探测 Visible 或 Occlusion 文件夹 (假设它们是 amodal_annotation 的兄弟目录)
+        # OSD 数据集通常结构:
+        #   /OSD_Amodal/amodal_annotation/
+        #   /OSD_Amodal/visible_annotation/  <-- 我们找这个
+        #   /OSD_Amodal/occlusion_annotation/ <-- 或者这个
+        parent_dir = os.path.dirname(amodal_root.rstrip('/'))
+        
+        self.vis_root = os.path.join(parent_dir, "visible_annotation")
+        self.occ_root = os.path.join(parent_dir, "occlusion_annotation")
+        
+        self.has_vis = os.path.exists(self.vis_root)
+        self.has_occ = os.path.exists(self.occ_root)
+        
+        print(f"✅ OSD ({split}): Found {len(self.mask_files)} instances (PNG format).")
+        print(f"   📂 Visible Dir Found: {self.has_vis}")
+        print(f"   📂 Occlusion Dir Found: {self.has_occ}")
+        
+        if not self.has_vis and not self.has_occ:
+            print("⚠️ Warning: No visible/occlusion masks found! mIoU_O will be 0.0.")
+
+    def __len__(self): return len(self.mask_files)
+    
+    def __getitem__(self, idx):
+        # 1. 获取 Amodal Mask 路径
+        mask_path = self.mask_files[idx]
+        filename = os.path.basename(mask_path) # e.g., "test27_1.png"
+        
+        # 2. 解析 Scene ID 以找到原图
+        # 文件名格式通常是: {scene_name}_{instance_id}.png
+        # 例如: test27_1.png -> scene: test27
+        scene_id = filename.rsplit('_', 1)[0]
+        
+        # 3. 读取 Image
+        # 尝试 .png 和 .jpg
+        img_path = os.path.join(self.image_root, scene_id + ".png")
+        if not os.path.exists(img_path):
+            img_path = os.path.join(self.image_root, scene_id + ".jpg")
+            
+        if os.path.exists(img_path):
+            image = Image.open(img_path).convert('RGB')
+            w, h = image.size
+        else:
+            # 找不到图就创个黑图 (防止崩溃)
+            h, w = 480, 640 # OSD 标准尺寸
+            image = Image.new('RGB', (w, h))
+
+        # 4. 读取 Amodal Mask (PNG -> 0/1)
+        # 打开 -> 转灰度 -> 转 numpy -> 二值化
+        amodal_mask = np.array(Image.open(mask_path).convert('L'))
+        amodal_mask = (amodal_mask > 0).astype(np.uint8)
+
+        # 5. 读取 Visible Mask
+        visible_mask = None
+        
+        if self.has_vis:
+            # 尝试找对应的 visible mask
+            vis_path = os.path.join(self.vis_root, filename)
+            if os.path.exists(vis_path):
+                vis_m = np.array(Image.open(vis_path).convert('L'))
+                visible_mask = (vis_m > 0).astype(np.uint8)
+        
+        elif self.has_occ:
+            # 如果只有 occlusion mask，则 Vis = Amodal - Occ
+            occ_path = os.path.join(self.occ_root, filename)
+            if os.path.exists(occ_path):
+                occ_m = np.array(Image.open(occ_path).convert('L'))
+                occ_m = (occ_m > 0).astype(np.uint8)
+                visible_mask = cv2.bitwise_and(amodal_mask, cv2.bitwise_not(occ_m))
+
+        # 如果都没找到，就只能退化为 Amodal (无法计算遮挡)
+        if visible_mask is None:
             visible_mask = amodal_mask.copy()
+
+        # 6. 生成 BBox (从 Amodal Mask 提取)
+        pos = np.where(amodal_mask > 0)
+        if len(pos[0]) > 0:
+            y1, x1, y2, x2 = pos[0].min(), pos[1].min(), pos[0].max(), pos[1].max()
+            bbox = [x1, y1, x2-x1, y2-y1]
+        else:
+            bbox = [0, 0, 10, 10]
         
-        # Get bbox and crop/resize
-        bbox = annotation['bbox']
-        image_crop, visible_mask_crop, amodal_mask_crop = self.crop_and_resize(
-            image, visible_mask, amodal_mask, bbox
-        )
-        
-        # Convert to tensors
-        # Image: normalize to [0, 1] and apply ImageNet normalization
-        image_tensor = transforms.ToTensor()(image_crop)
-        # Apply ImageNet normalization
-        normalize = transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
-        image_tensor = normalize(image_tensor)
-        
-        # Masks: convert to float tensors
-        visible_mask_tensor = torch.from_numpy(visible_mask_crop).float().unsqueeze(0)
-        amodal_mask_tensor = torch.from_numpy(amodal_mask_crop).float().unsqueeze(0)
+        # 7. 数据增强处理 (Resize, Normalize等)
+        img_t, vis_t, amo_t = self.process_data(image, amodal_mask, visible_mask, bbox)
         
         return {
-            'image': image_tensor,
-            'visible_mask': visible_mask_tensor,
-            'amodal_mask': amodal_mask_tensor,
-            'bbox': torch.tensor(bbox, dtype=torch.float32),
-            'category_id': annotation['category_id'],
-            'image_id': image_id,
-            'annotation_id': annotation['id'],
-            'area': annotation['area'],
-            'iscrowd': annotation.get('iscrowd', 0),
-            'occlude_rate': annotation.get('occlude_rate', 0.0),
-            'filename': image_info['file_name'],
-            'dataset': 'd2sa'
+            'image': img_t, 
+            'visible_mask': vis_t, 
+            'amodal_mask': amo_t, 
+            'dataset': 'osd'
         }
-
-    def __len__(self) -> int:
-        return len(self.annotations)
-
-
-class CombinedDataset(Dataset):
-    """
-    Combined dataset that can merge ViTASim, COCOA, KINS, and D2SA datasets
-    """
-    def __init__(self, datasets: List[Dataset]):
-        """
-        Args:
-            datasets: List of dataset objects to combine
-        """
-        self.datasets = datasets
-        self.dataset_sizes = [len(d) for d in datasets]
-        self.cumulative_sizes = np.cumsum([0] + self.dataset_sizes)
-        
-        print(f"Combined dataset with {len(self)} total samples:")
-        for i, size in enumerate(self.dataset_sizes):
-            print(f"  Dataset {i}: {size} samples")
-    
-    def __getitem__(self, idx: int):
-        # Find which dataset this index belongs to
-        dataset_idx = np.searchsorted(self.cumulative_sizes[1:], idx, side='right')
-        # Get the local index within that dataset
-        local_idx = idx - self.cumulative_sizes[dataset_idx]
-        return self.datasets[dataset_idx][local_idx]
-    
-    def __len__(self) -> int:
-        return sum(self.dataset_sizes)
-
-
-# Legacy class name for backward compatibility
-class AmodalSegmentationDataset(ViTASimDataset):
-    """Backward compatibility alias"""
-    pass
+class ViTASimDataset(COCOADataset): pass # Placeholder if needed

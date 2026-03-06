@@ -1,0 +1,52 @@
+# ViTASim Finetuning Configuration (CIM Version)
+model:
+  img_size: 224
+  patch_size: 16
+  in_channels: 4
+  embed_dim: 768
+  depth: 12
+  num_heads: 12
+  mlp_ratio: 4
+  dropout: 0.1
+  shared_channels: [512, 256]
+  task_specific_channels: [128, 64]
+  # 记得确认这里的路径是你刚才跑出来的 KINS 最佳权重
+  pretrained_model: "/root/ViTA-Seg/best-models-dual-head-hybrid-fused/hybridfused_occ_0.50-lr_2e-05-bs_32-0117_2002/best_model_epoch_47.pth"
+  freeze_pretrained: False
+  freeze_backbone: False
+
+data:
+  datasets: "vitasim"
+  target_size: [224, 224]
+  vitasim:
+    root_dir: "/root/ViTA-Seg/data/ViTASimData"
+
+training:
+  epochs: 50
+  batch_size: 32
+  num_workers: 4
+  learning_rate: 2.0e-5
+  min_lr: 1.0e-7
+  weight_decay: 0.05
+  
+  # 👇👇👇 之前缺少的就是这一行 👇👇👇
+  seed: 42  
+  
+  gradient_clip_norm: 0.1     # 建议加上这个防止梯度爆炸
+  gradient_accumulation_steps: 1
+
+  loss_weights:
+    amodal: 1.0
+    occluded: 0.5
+    dice: 1.0
+    bce: 1.0
+  
+  optimizer:
+    type: "adamw"
+  
+  scheduler:
+    type: "warmup_linear"
+    warmup_iters: 100
+
+wandb:
+  project: "ViTA-Seg-ViTASim-CIM-Attack"

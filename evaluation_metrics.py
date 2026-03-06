@@ -396,6 +396,7 @@ def compute_c2f_compatible_metrics(pred_masks: torch.Tensor,
     Returns:
         Dictionary of evaluation metrics
     """
+    pred_masks = torch.sigmoid(pred_masks)
     # Initialize metric calculators
     seg_metrics = AmodalSegmentationMetrics()
     consistency_metrics = ConsistencyMetrics()
